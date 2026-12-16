@@ -1,11 +1,3 @@
-// Mic client: captures your microphone and streams it to the server's /ws endpoint.
-//
-//   mic  --(ffmpeg: raw PCM)-->  this script  --(WebSocket binary frames)-->  index.ts (/ws)
-//                                                                                 |
-//   console  <--(JSON transcripts)-- this script <--(WebSocket text frames)-------+
-//
-// Run the server first (npx tsx index.ts), then in a second terminal: npx tsx mic.ts
-
 import { spawn, spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import ffmpegStatic from "ffmpeg-static";
@@ -20,7 +12,8 @@ const SAMPLE_RATE = 16000;
 // 1) Find an ffmpeg binary: explicit env var > bundled ffmpeg-static > one on PATH.
 function findFfmpeg(): string {
     if (process.env.FFMPEG_PATH) return process.env.FFMPEG_PATH;
-    if (ffmpegStatic && existsSync(ffmpegStatic)) return ffmpegStatic;
+    const bundled = ffmpegStatic as unknown as string | null; // typings differ between CJS/ESM resolution
+    if (bundled && existsSync(bundled)) return bundled;
     return "ffmpeg";
 }
 const FFMPEG = findFfmpeg();
@@ -84,10 +77,33 @@ ws.on("open", () => {
     });
 });
 
-// 4) Transcripts come back as JSON text frames: {type, event, turnIndex, transcript}
+// 4) The server sends JSON text frames:
+//    {type:"transcript", event, turnIndex, transcript}  what you said (live / final)
+//    {type:"reply_delta", text}                         next piece of the assistant's answer
+//    {type:"reply_end"} / {type:"reply_cancel"}         answer finished / you interrupted it
+let replyOpen = false;
 ws.on("message", (data) => {
     try {
         const msg = JSON.parse(data.toString());
+        if (msg.type === "reply_delta") {
+            if (!replyOpen) {
+                process.stdout.write("[Rana AI] ");
+                replyOpen = true;
+            }
+            process.stdout.write(msg.text);
+            return;
+        }
+        if (msg.type === "reply_error") {
+            if (replyOpen) process.stdout.write("\n"); // finish any half-printed reply first
+            replyOpen = false;
+            console.error(`[error] ${msg.message}`);
+            return;
+        }
+        if (msg.type === "reply_end" || msg.type === "reply_cancel") {
+            if (replyOpen) process.stdout.write(msg.type === "reply_cancel" ? " ...[interrupted]\n" : "\n");
+            replyOpen = false;
+            return;
+        }
         if (msg.type !== "transcript") return;
         if (msg.event === "EndOfTurn") {
             process.stdout.write(`\r\x1b[K[final] ${msg.transcript}\n`); // overwrite the live line

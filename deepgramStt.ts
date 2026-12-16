@@ -2,10 +2,13 @@ import { DeepgramClient } from "@deepgram/sdk";
 import fastifyWebsocket from "@fastify/websocket";
 import fastify from "fastify";
 import { configDotenv } from "dotenv";
+import { ChatMessage, getGroqChatStream, REPLY_ERROR_MESSAGE } from "./groqBrain";
 
 configDotenv();
 
 const apiKey = process.env.DEEPGRAM_API_KEY;
+
+
 if (!apiKey) {
     throw new Error("Missing DEEPGRAM_API_KEY in .env");
 }
@@ -16,16 +19,89 @@ function toBuffer(data: Buffer | ArrayBuffer | Buffer[]): Buffer {
     return Buffer.from(data);
 }
 
+
 const app = fastify({ logger: true });
 await app.register(fastifyWebsocket);
 const client = new DeepgramClient();
 
 app.get("/ws", { websocket: true }, async (socket) => {
-    const pending : Buffer[] = [];
+    const pending: Buffer[] = [];
     let dgOpen = false;
     let clientClosed = false;
 
-    // WebSocket #2: Node.js <-> Deepgram (created per client session)
+    // --- Voice agent state (per client session) ---
+    const history: ChatMessage[] = [];
+    let replyAbort: AbortController | null = null;
+
+    const sendToClient = (payload: object) => {
+        if (socket.readyState === socket.OPEN) socket.send(JSON.stringify(payload));
+    };
+
+    // Stop the reply that is currently streaming (user started talking, or a new turn began)
+    const cancelReply = () => {
+        if (!replyAbort) return;
+        console.log("[rana] reply cancelled (you started speaking)");
+        replyAbort.abort();
+        replyAbort = null;
+        sendToClient({ type: "reply_cancel" });
+    };
+
+    const reply = async (userText: string) => {
+        cancelReply();
+        console.log("[rana ai] thinking...");
+        const messages = [...history, { role: "user" as const, content: userText }];
+        history.push({ role: "user", content: userText });
+
+        // Pushed now and filled as tokens arrive, so history order stays correct
+        // even if this reply gets cancelled and a new turn starts right away.
+        const assistantMsg: ChatMessage = { role: "assistant", content: "" };
+        history.push(assistantMsg);
+
+        const abort = new AbortController();
+        replyAbort = abort;
+        try {
+            for await (const token of getGroqChatStream(messages, abort.signal)) {
+                assistantMsg.content += token;
+                sendToClient({ type: "reply_delta", text: token });
+            }
+            if (!assistantMsg.content.trim()) {
+                console.error("\n[Groq error] The model returned an empty response.");
+                sendToClient({ type: "reply_error", message: REPLY_ERROR_MESSAGE });
+            } else {
+                sendToClient({ type: "reply_end" });
+                console.log(`[rana] ${assistantMsg.content}`);
+            }
+        } catch (error) {
+            if (!abort.signal.aborted) {
+                console.error("\n[Groq error]", error);
+                sendToClient({ type: "reply_error", message: REPLY_ERROR_MESSAGE });
+            }
+        } finally {
+            if (!assistantMsg.content) history.splice(history.indexOf(assistantMsg), 1);
+            if (replyAbort === abort) replyAbort = null;
+        }
+    };
+
+    // WebSocket #1: Mic client <-> Node.js
+    socket.on("message", (data: Buffer | ArrayBuffer | Buffer[]) => {
+        const chunk = toBuffer(data);
+        if (dgOpen && connection.readyState === 1) {
+            connection.sendMedia(chunk);
+        } else if (chunk.length) {
+            pending.push(chunk);
+        }
+    });
+
+    socket.on("close", () => {
+        clientClosed = true;
+        cancelReply();
+        if (connection.readyState === 1) {
+            connection.sendCloseStream({ type: "CloseStream" });
+        }
+        connection.close();
+    });
+
+    // WebSocket #2: Node.js <-> Deepgram
     const connection = await client.listen.v2.connect({
         model: "flux-general-multi",
         encoding: "linear16",
@@ -36,30 +112,12 @@ app.get("/ws", { websocket: true }, async (socket) => {
         Authorization: `Token ${apiKey}`,
     });
 
-    // WebSocket #1: Mic client <-> Node.js
-    socket.on("message", (data: Buffer | ArrayBuffer | Buffer[]) => {
-        const chunk = toBuffer(data);
-        if (dgOpen && connection.readyState === 1) {
-            connection.sendMedia(chunk);
-        }else if(chunk.length){
-            pending.push(chunk);
-        }
-    });
-
-    socket.on("close", () => {
-        clientClosed = true;
-        if (connection.readyState === 1) {
-            connection.sendCloseStream({ type: "CloseStream" });
-        }
-        connection.close();
-    });
-
     connection.on("open", () => {
         if (clientClosed) {
             connection.close();
             return;
         }
-        for(const chunk of pending){
+        for (const chunk of pending) {
             connection.sendMedia(chunk);
         }
         pending.length = 0;
@@ -69,11 +127,15 @@ app.get("/ws", { websocket: true }, async (socket) => {
 
     connection.on("message", (message) => {
         if (message.type === "TurnInfo") {
+            // Barge-in: If user interuppts between deepgram transcript generation
+            if (message.event === "StartOfTurn") cancelReply();
+
             const text = message.transcript?.trim();
             if (!text) return;
 
             if (message.event === "EndOfTurn") {
                 process.stdout.write(`\r\x1b[K[final] ${text}\n`);
+                void reply(text); // LLM Generating answer in this function
             } else {
                 process.stdout.write(`\r\x1b[K[live] ${text}`);
             }
@@ -88,7 +150,7 @@ app.get("/ws", { websocket: true }, async (socket) => {
                     })
                 );
             }
-        }else if (message.type === "Error") {
+        } else if (message.type === "Error") {
             console.error(`\n[Deepgram error] ${message.code}: ${message.description}`);
         }
     });
