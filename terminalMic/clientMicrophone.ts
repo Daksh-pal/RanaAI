@@ -2,8 +2,21 @@ import { spawn, spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import ffmpegStatic from "ffmpeg-static";
 import WebSocket from "ws";
+import { PcmPlayer } from "./audioPlayer";
 
 const WS_URL = process.env.WS_URL ?? "ws://localhost:3000/ws";
+
+// Use headphones: otherwise the microphone hears Rana's voice and treats it as you speaking,
+// so she interrupts herself. HALF_DUPLEX=1 mutes the mic while she talks (no voice interrupting then).
+const HALF_DUPLEX = process.env.HALF_DUPLEX === "1";
+
+// Speaker output. If there is no audio device, keep running with text only.
+let player: PcmPlayer | null = null;
+try {
+    player = new PcmPlayer();
+} catch (error) {
+    console.error(`Audio output unavailable (${(error as Error).message}); replies will be text only.`);
+}
 
 // The server tells Deepgram "linear16, 16000 Hz", so we MUST send exactly that:
 // raw 16-bit little-endian PCM, 16 kHz, mono, no file header.
@@ -68,6 +81,8 @@ ws.on("open", () => {
 
     // Every chunk ffmpeg writes to stdout is a slice of live audio -> send it as a binary frame.
     ffmpeg.stdout!.on("data", (chunk: Buffer) => {
+        // Half-duplex mode: don't send the mic while Rana is speaking, so she can't hear herself.
+        if (HALF_DUPLEX && player?.isPlaying) return;
         if (ws.readyState === WebSocket.OPEN) ws.send(chunk, { binary: true });
     });
 
@@ -81,10 +96,26 @@ ws.on("open", () => {
 //    {type:"transcript", event, turnIndex, transcript}  what you said (live / final)
 //    {type:"reply_delta", text}                         next piece of the assistant's answer
 //    {type:"reply_end"} / {type:"reply_cancel"}         answer finished / you interrupted it
+//    {type:"stop_audio"}                                you started talking: silence the speakers now
+//    {type:"tts_error", message}                        speech unavailable, the text reply still arrives
+//    binary frame                                       a chunk of Rana's voice (raw PCM, 16 kHz mono)
 let replyOpen = false;
-ws.on("message", (data) => {
+ws.on("message", (data, isBinary) => {
+    if (isBinary) {
+        const audio = Array.isArray(data) ? Buffer.concat(data) : Buffer.isBuffer(data) ? data : Buffer.from(new Uint8Array(data));
+        player?.enqueue(audio);
+        return;
+    }
     try {
         const msg = JSON.parse(data.toString());
+        if (msg.type === "stop_audio") {
+            player?.stop();
+            return;
+        }
+        if (msg.type === "tts_error") {
+            console.error(`\n[voice] ${msg.message}`);
+            return;
+        }
         if (msg.type === "reply_delta") {
             if (!replyOpen) {
                 process.stdout.write("[Rana AI] ");
@@ -119,6 +150,7 @@ ws.on("error", (err) => console.error(`\nWebSocket error: ${err.message} (is the
 ws.on("close", () => {
     console.log("\nDisconnected.");
     ffmpeg?.kill();
+    player?.close();
     process.exit(0);
 });
 

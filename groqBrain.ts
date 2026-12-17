@@ -43,15 +43,14 @@ export async function* getGroqChatStream(history: ChatMessage[], signal?: AbortS
             messages: [{ role: "system", content: VOICE_AGENT_SYSTEM_PROMPT }, ...history],
             model: "openai/gpt-oss-20b",
             temperature: 0.7,
-            max_completion_tokens: 1024, // reasoning tokens count toward this too
-            reasoning_effort: "low",     // less hidden "thinking" = faster first word
+            max_completion_tokens: 1024,
+            reasoning_effort: "low",
             stream: true,
         },
         { signal }
     );
 
     for await (const part of stream) {
-        // gpt-oss streams its reasoning in delta.reasoning; we only speak delta.content
         const token = part.choices[0]?.delta?.content;
         if (token) yield token;
     }

@@ -3,6 +3,8 @@ import fastifyWebsocket from "@fastify/websocket";
 import fastify from "fastify";
 import { configDotenv } from "dotenv";
 import { ChatMessage, getGroqChatStream, REPLY_ERROR_MESSAGE } from "./groqBrain";
+import { startTtsStream, TTS_ERROR_MESSAGE, type TtsStream } from "./elevenlabsTts";
+import { createSentenceSplitter } from "./sentences";
 
 configDotenv();
 
@@ -32,6 +34,7 @@ app.get("/ws", { websocket: true }, async (socket) => {
     // --- Voice agent state (per client session) ---
     const history: ChatMessage[] = [];
     let replyAbort: AbortController | null = null;
+    let activeTts: TtsStream | null = null; // speech for the current reply (can outlive the text stream)
 
     const sendToClient = (payload: object) => {
         if (socket.readyState === socket.OPEN) socket.send(JSON.stringify(payload));
@@ -39,10 +42,15 @@ app.get("/ws", { websocket: true }, async (socket) => {
 
     // Stop the reply that is currently streaming (user started talking, or a new turn began)
     const cancelReply = () => {
-        if (!replyAbort) return;
+        // Speech is generated much faster than it plays, so the client can still be playing buffered
+        // audio after the server is done with the reply. Always tell it to go quiet.
+        sendToClient({ type: "stop_audio" });
+        if (!replyAbort && !activeTts) return;
         console.log("[rana] reply cancelled (you started speaking)");
-        replyAbort.abort();
+        replyAbort?.abort();
         replyAbort = null;
+        activeTts?.cancel();
+        activeTts = null;
         sendToClient({ type: "reply_cancel" });
     };
 
@@ -59,15 +67,50 @@ app.get("/ws", { websocket: true }, async (socket) => {
 
         const abort = new AbortController();
         replyAbort = abort;
+
+        // Speech output. Opened now so the connection is ready by the time the first sentence is written.
+        // If ElevenLabs is unavailable, the text reply still works.
+        const splitter = createSentenceSplitter();
+        let tts: TtsStream | null = null;
+        const dropTts = () => {
+            tts?.cancel();
+            if (activeTts === tts) activeTts = null;
+        };
+        const ttsFailed = (error: Error) => {
+            console.error("\n[ElevenLabs error]", error.message);
+            sendToClient({ type: "tts_error", message: TTS_ERROR_MESSAGE });
+            if (activeTts === tts) activeTts = null;
+        };
+        try {
+            tts = startTtsStream({
+                onAudio: (chunk) => {
+                    if (socket.readyState === socket.OPEN) socket.send(chunk, { binary: true });
+                },
+                onDone: () => {
+                    if (activeTts === tts) activeTts = null;
+                },
+                onError: ttsFailed,
+            });
+            activeTts = tts;
+        } catch (error) {
+            ttsFailed(error as Error);
+        }
+
         try {
             for await (const token of getGroqChatStream(messages, abort.signal)) {
                 assistantMsg.content += token;
                 sendToClient({ type: "reply_delta", text: token });
+                // Speak each sentence as soon as it is complete, while the model keeps writing.
+                for (const sentence of splitter.push(token)) tts?.sendText(sentence, { flush: true });
             }
             if (!assistantMsg.content.trim()) {
                 console.error("\n[Groq error] The model returned an empty response.");
                 sendToClient({ type: "reply_error", message: REPLY_ERROR_MESSAGE });
+                dropTts();
             } else {
+                const rest = splitter.flush();
+                if (rest) tts?.sendText(rest, { flush: true });
+                tts?.finish();
                 sendToClient({ type: "reply_end" });
                 console.log(`[rana] ${assistantMsg.content}`);
             }
@@ -75,6 +118,7 @@ app.get("/ws", { websocket: true }, async (socket) => {
             if (!abort.signal.aborted) {
                 console.error("\n[Groq error]", error);
                 sendToClient({ type: "reply_error", message: REPLY_ERROR_MESSAGE });
+                dropTts();
             }
         } finally {
             if (!assistantMsg.content) history.splice(history.indexOf(assistantMsg), 1);
