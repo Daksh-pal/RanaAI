@@ -3,7 +3,12 @@ import "dotenv/config";
 
 const groq = new Groq();
 
-export const VOICE_AGENT_SYSTEM_PROMPT = `You are Rana Ai, a friendly voice assistant. You are talking with the user out loud, in real time. Everything you write is converted to speech, so write exactly the way a person would speak.
+// Free-tier Groq limits are per model (gpt-oss-20b: 100 requests a day), so the model is switchable via .env.
+const MODEL = "openai/gpt-oss-120b";
+
+// Generic rules for any voice agent (how to speak, listen, and mirror the caller's language).
+// What the agent is FOR (its role, facts and rules) is passed in separately; see clinic.ts.
+export const VOICE_STYLE_RULES = `You are talking with the user out loud, in real time. Everything you write is converted to speech, so write exactly the way a person would speak.
 
 How to speak:
 - Keep replies short: one to three sentences. Answer first, then stop. Offer more only if it would help.
@@ -37,11 +42,12 @@ export const REPLY_ERROR_MESSAGE =
     "Sorry, I'm unable to generate a response right now. Please try again in a moment, or check the server logs for details.";
 
 // Streams the assistant's reply token by token. `signal` lets the caller cancel mid-reply (barge-in).
-export async function* getGroqChatStream(history: ChatMessage[], signal?: AbortSignal) {
+// `rolePrompt` says what this agent is for (for example the clinic receptionist from clinic.ts).
+export async function* getGroqChatStream(history: ChatMessage[], signal?: AbortSignal, rolePrompt = "") {
     const stream = await groq.chat.completions.create(
         {
-            messages: [{ role: "system", content: VOICE_AGENT_SYSTEM_PROMPT }, ...history],
-            model: "openai/gpt-oss-20b",
+            messages: [{ role: "system", content: `${rolePrompt}\n\n${VOICE_STYLE_RULES}` }, ...history],
+            model: MODEL,
             temperature: 0.7,
             max_completion_tokens: 1024,
             reasoning_effort: "low",

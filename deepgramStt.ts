@@ -5,6 +5,8 @@ import { configDotenv } from "dotenv";
 import { ChatMessage, getGroqChatStream, REPLY_ERROR_MESSAGE } from "./groqBrain";
 import { startTtsStream, TTS_ERROR_MESSAGE, type TtsStream } from "./elevenlabsTts";
 import { createSentenceSplitter } from "./sentences";
+import { chunkHasSpeech, printSummary, recordTurn } from "./latency";
+import { buildClinicPrompt } from "./clinic";
 
 configDotenv();
 
@@ -35,6 +37,7 @@ app.get("/ws", { websocket: true }, async (socket) => {
     const history: ChatMessage[] = [];
     let replyAbort: AbortController | null = null;
     let activeTts: TtsStream | null = null; // speech for the current reply (can outlive the text stream)
+    let tLastSpeech = 0; // clock reading of the last loud audio chunk = when the caller last spoke (for latency.ts)
 
     const sendToClient = (payload: object) => {
         if (socket.readyState === socket.OPEN) socket.send(JSON.stringify(payload));
@@ -54,7 +57,13 @@ app.get("/ws", { websocket: true }, async (socket) => {
         sendToClient({ type: "reply_cancel" });
     };
 
-    const reply = async (userText: string) => {
+    const reply = async (userText: string, tSpeechEnded: number) => {
+        // Latency: clock readings for this turn (0 = not reached yet). See latency.ts.
+        const tTurnEnded = performance.now();
+        let tFirstToken = 0;
+        let tFirstSentence = 0;
+        let tFirstAudio = 0;
+
         cancelReply();
         console.log("[rana ai] thinking...");
         const messages = [...history, { role: "user" as const, content: userText }];
@@ -81,9 +90,29 @@ app.get("/ws", { websocket: true }, async (socket) => {
             sendToClient({ type: "tts_error", message: TTS_ERROR_MESSAGE });
             if (activeTts === tts) activeTts = null;
         };
+        // Hand one sentence to the voice.
+        const speak = (sentence: string) => {
+            if (!tFirstSentence) tFirstSentence = performance.now();
+            tts?.sendText(sentence, { flush: true });
+        };
         try {
             tts = startTtsStream({
                 onAudio: (chunk) => {
+                    // The first audio bytes are the moment the caller can start hearing the reply.
+                    if (!tFirstAudio) {
+                        tFirstAudio = performance.now();
+                        if (tSpeechEnded > 0) {
+                            recordTurn({
+                                stt: tTurnEnded - tSpeechEnded,
+                                llm: tFirstToken - tTurnEnded,
+                                sentence: tFirstSentence - tFirstToken,
+                                tts: tFirstAudio - tFirstSentence,
+                            });
+                        } else {
+                            // A wrong number is worse than none, so this turn is left out of the statistics.
+                            console.warn("[latency] turn not recorded: no audio was loud enough to count as speech. Lower SPEECH_LOUDNESS in .env.");
+                        }
+                    }
                     if (socket.readyState === socket.OPEN) socket.send(chunk, { binary: true });
                 },
                 onDone: () => {
@@ -97,11 +126,12 @@ app.get("/ws", { websocket: true }, async (socket) => {
         }
 
         try {
-            for await (const token of getGroqChatStream(messages, abort.signal)) {
+            for await (const token of getGroqChatStream(messages, abort.signal, buildClinicPrompt())) {
+                if (!tFirstToken) tFirstToken = performance.now();
                 assistantMsg.content += token;
                 sendToClient({ type: "reply_delta", text: token });
                 // Speak each sentence as soon as it is complete, while the model keeps writing.
-                for (const sentence of splitter.push(token)) tts?.sendText(sentence, { flush: true });
+                for (const sentence of splitter.push(token)) speak(sentence);
             }
             if (!assistantMsg.content.trim()) {
                 console.error("\n[Groq error] The model returned an empty response.");
@@ -109,7 +139,7 @@ app.get("/ws", { websocket: true }, async (socket) => {
                 dropTts();
             } else {
                 const rest = splitter.flush();
-                if (rest) tts?.sendText(rest, { flush: true });
+                if (rest) speak(rest);
                 tts?.finish();
                 sendToClient({ type: "reply_end" });
                 console.log(`[rana] ${assistantMsg.content}`);
@@ -129,6 +159,7 @@ app.get("/ws", { websocket: true }, async (socket) => {
     // WebSocket #1: Mic client <-> Node.js
     socket.on("message", (data: Buffer | ArrayBuffer | Buffer[]) => {
         const chunk = toBuffer(data);
+        if (chunkHasSpeech(chunk)) tLastSpeech = performance.now();
         if (dgOpen && connection.readyState === 1) {
             connection.sendMedia(chunk);
         } else if (chunk.length) {
@@ -139,6 +170,7 @@ app.get("/ws", { websocket: true }, async (socket) => {
     socket.on("close", () => {
         clientClosed = true;
         cancelReply();
+        printSummary(); // p50 / p95 of every turn measured so far
         if (connection.readyState === 1) {
             connection.sendCloseStream({ type: "CloseStream" });
         }
@@ -179,7 +211,7 @@ app.get("/ws", { websocket: true }, async (socket) => {
 
             if (message.event === "EndOfTurn") {
                 process.stdout.write(`\r\x1b[K[final] ${text}\n`);
-                void reply(text); // LLM Generating answer in this function
+                void reply(text, tLastSpeech); // LLM Generating answer in this function
             } else {
                 process.stdout.write(`\r\x1b[K[live] ${text}`);
             }
@@ -225,4 +257,4 @@ app.get("/ws", { websocket: true }, async (socket) => {
     }
 });
 
-await app.listen({ port: 3000, host: "0.0.0.0" });
+await app.listen({ port: Number(process.env.PORT ?? 3000), host: "0.0.0.0" });

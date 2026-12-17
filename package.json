@@ -1,5 +1,9 @@
 {
   "type": "module",
+  "scripts": {
+    "start": "tsx deepgramStt.ts",
+    "client": "tsx terminalMic/clientMicrophone.ts"
+  },
   "dependencies": {
     "@deepgram/sdk": "^5.23.0",
     "@fastify/websocket": "^11.3.8",
